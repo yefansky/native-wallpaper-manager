@@ -47,23 +47,37 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(updater.UpdateError):
             self.client.check('0.1.11')
 
-    def test_anonymous_check_succeeds_without_authorization(self):
-        # 公开仓库匿名读取 Release：空 token 也能检查，且请求头不带 Authorization。
+    def test_anonymous_check_uses_web_redirect(self):
         client = updater.GitHubUpdater('')
         client.session = Mock()
-        name = 'DesktopGallery-0.1.12-Setup.exe'
-        release = updater.Release('0.1.12', name, client.api + '/assets/1', client.api + '/assets/2', 7)
-        payload = {'tag_name': 'v0.1.12', 'assets': [
-            {'name': name, 'url': release.installer_url, 'size': 7, 'state': 'uploaded'},
-            {'name': name + '.sha256', 'url': release.checksum_url, 'state': 'uploaded'}]}
-        client.session.get.return_value = response(json.dumps(payload).encode())
+        redirect = Mock(status_code=200, headers={},
+                        url='https://github.com/yefansky/native-wallpaper-manager/releases/tag/v0.1.13')
+        redirect.close = Mock()
+        size = Mock(status_code=200, headers={'Content-Length': '7'})
+        size.close = Mock()
+        client.session.get.side_effect = [redirect, size]
 
-        found = client.check('0.1.11')
+        found = client.check('0.1.12')
 
         self.assertIsNotNone(found)
-        self.assertEqual(found.version, '0.1.12')
-        self.assertEqual(client.session.get.call_args.args[0], client.api + '/latest')
-        self.assertNotIn('Authorization', client.session.get.call_args.kwargs['headers'])
+        self.assertEqual(found.version, '0.1.13')
+        self.assertEqual(found.name, 'DesktopGallery-0.1.13-Setup.exe')
+        self.assertEqual(
+            found.installer_url,
+            'https://github.com/yefansky/native-wallpaper-manager/releases/download/v0.1.13/DesktopGallery-0.1.13-Setup.exe')
+        self.assertEqual(found.size, 7)
+        self.assertEqual(client.session.get.call_args_list[0].args[0], client.latest_url)
+        self.assertNotIn('Authorization', client.session.get.call_args_list[0].kwargs['headers'])
+
+    def test_anonymous_invalid_redirect_is_rejected(self):
+        client = updater.GitHubUpdater('')
+        client.session = Mock()
+        redirect = Mock(status_code=200, headers={},
+                        url='https://github.com/yefansky/native-wallpaper-manager/releases/latest')
+        redirect.close = Mock()
+        client.session.get.return_value = redirect
+        with self.assertRaises(updater.UpdateError):
+            client.check('0.1.12')
 
     def test_credentials_stripped_on_cdn_redirect(self):
         self.client.session.get.side_effect = [
@@ -115,6 +129,7 @@ class UpdateTests(unittest.TestCase):
         self.assertLess(script.index('Wait-Process'), script.index('Start-Process'))
         self.assertIn("O''Brien", script)
         self.assertIn('-Timeout 120', script)
+        self.assertIn('NOREDIRECTIONGUARD', script)
         self.assertIn('Hidden', command)
 
     def test_frozen_autostart_uses_exe_only(self):

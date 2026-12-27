@@ -11,6 +11,7 @@ DisableDirPage=yes
 DefaultGroupName=Desktop Gallery
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist\installer

@@ -72,6 +72,7 @@ class GitHubUpdater:
         self.repository = repository
         self.token = token
         self.api = f'https://api.github.com/repos/{repository}/releases'
+        self.latest_url = f'https://github.com/{repository}/releases/latest'
         self.session = requests.Session()
         # Avoid implicit netrc credentials being forwarded to an asset CDN.
         self.session.auth = _NoNetrcAuth()
@@ -83,12 +84,16 @@ class GitHubUpdater:
             api = host == 'api.github.com'
             if (parsed.scheme != 'https' or parsed.username or parsed.password
                     or parsed.port not in (None, 443)
-                    or host not in {'api.github.com', 'release-assets.githubusercontent.com',
+                    or host not in {'github.com', 'api.github.com', 'release-assets.githubusercontent.com',
                                     'objects.githubusercontent.com', 'github-releases.githubusercontent.com'}
                     or (api and not parsed.path.startswith(f'/repos/{self.repository}/releases/'))):
                 raise UpdateError('更新下载地址不属于指定 GitHub 仓库或可信资产服务。')
-            headers = {'Accept': 'application/octet-stream' if binary else 'application/vnd.github+json',
-                       'User-Agent': 'DesktopGallery-Updater', 'X-GitHub-Api-Version': '2022-11-28'}
+            headers = {'Accept': ('application/octet-stream' if binary
+                                  else 'application/vnd.github+json' if api
+                                  else 'text/html,application/xhtml+xml'),
+                       'User-Agent': 'DesktopGallery-Updater'}
+            if api:
+                headers['X-GitHub-Api-Version'] = '2022-11-28'
             if api and self.token:
                 headers['Authorization'] = f'Bearer {self.token}'
             try:
@@ -125,7 +130,44 @@ class GitHubUpdater:
         finally:
             response.close()
 
+    def _latest_tag_from_web(self) -> str:
+        """Resolve the latest tag from the web redirect, not the rate-limited API."""
+        response = self._get(self.latest_url)
+        try:
+            final_url = response.url
+        finally:
+            response.close()
+        path = final_url.split('?', 1)[0].rstrip('/')
+        marker = '/releases/tag/'
+        if marker not in path:
+            raise UpdateError('更新服务返回了无效的版本信息，请稍后重试。')
+        tag = path.split(marker, 1)[1]
+        if not tag or '/' in tag:
+            raise UpdateError('更新服务返回了无效的版本信息，请稍后重试。')
+        version_tuple(tag.removeprefix('v'))
+        return tag
+
+    def _asset_size(self, url: str) -> int:
+        response = self._get(url, True)
+        try:
+            size = int(response.headers.get('Content-Length') or '0')
+        finally:
+            response.close()
+        if size < 0 or size > MAX_INSTALLER:
+            raise UpdateError('安装包大小无效。')
+        return size
+
     def check(self, current: str = VERSION) -> Release | None:
+        if not self.token:
+            tag = self._latest_tag_from_web()
+            version = tag.removeprefix('v')
+            if version_tuple(version) <= version_tuple(current):
+                return None
+            name = f'DesktopGallery-{version}-Setup.exe'
+            base = f'https://github.com/{self.repository}/releases/download/{tag}'
+            installer_url = f'{base}/{name}'
+            return Release(version, name, installer_url, installer_url + '.sha256',
+                           self._asset_size(installer_url))
         import json
         try:
             payload = json.loads(b''.join(self._chunks(self._get(self.api + '/latest'), 2 * 1024 * 1024)))
@@ -160,12 +202,13 @@ class GitHubUpdater:
         partial = folder / (release.name + '.partial')
         target = folder / release.name
         digest = hashlib.sha256()
+        limit = release.size if 0 < release.size <= MAX_INSTALLER else MAX_INSTALLER
         try:
             with partial.open('xb') as output:
-                for chunk in self._chunks(self._get(release.installer_url, True), release.size):
+                for chunk in self._chunks(self._get(release.installer_url, True), limit):
                     output.write(chunk)
                     digest.update(chunk)
-            if partial.stat().st_size != release.size or digest.hexdigest() != match[1].lower():
+            if (release.size and partial.stat().st_size != release.size) or digest.hexdigest() != match[1].lower():
                 raise UpdateError('安装包完整性校验失败，已拒绝安装；当前版本未修改。')
             partial.replace(target)
             return target
@@ -181,7 +224,7 @@ def launch_installer(path: Path) -> None:
     # A system helper owns the wait, so no packaged exe remains locked by it.
     def ps_quote(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
-    args = ['/SILENT', '/NORESTART', '/RESTARTAPP',
+    args = ['/SILENT', '/NORESTART', '/NOREDIRECTIONGUARD', '/RESTARTAPP',
             '"/DIR=' + str(Path(sys.executable).parent) + '"']
     script = (
         f"$ErrorActionPreference='Stop'; $p=Get-Process -Id {os.getpid()} -ErrorAction SilentlyContinue; "
